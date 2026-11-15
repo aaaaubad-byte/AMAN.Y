@@ -77,7 +77,46 @@ async function github(repository, path, options = {}) {
   return githubApi(`/repos/${repo}${path}`, options);
 }
 
-function registerTools(server) {
+
+
+const DEFAULT_SUPABASE_PROJECT_REF = "nusjnnrtpxbpphphmdsc";
+const projectRefSchema = z.string().trim().regex(/^[a-z0-9]{20}$/, "معرّف مشروع Supabase غير صالح.");
+
+async function supabaseApi(path, options = {}) {
+  const token = process.env.SAHM_SUP_TOK;
+  if (!token) {
+    throw new Error("SAHM_SUP_TOK غير مضبوط في إعدادات Render.");
+  }
+
+  const response = await fetch(`https://api.supabase.com/v1${path}`, {
+    ...options,
+    headers: {
+      Authorization: `Bearer ${token}`,
+      Accept: "application/json",
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+  const responseText = await response.text();
+  let data;
+  try {
+    data = responseText ? JSON.parse(responseText) : {};
+  } catch {
+    data = { message: responseText };
+  }
+
+  if (!response.ok) {
+    const detail = data.message || data.error || responseText || "خطأ غير معروف";
+    throw new Error(`Supabase HTTP ${response.status}: ${detail}`);
+  }
+  return data;
+}
+
+function getProjectRef(value) {
+  return value || process.env.SUPABASE_PROJECT_REF || DEFAULT_SUPABASE_PROJECT_REF;
+}
+\nfunction registerTools(server) {
   // استعراض الملفات
   server.tool(
     "list_files",
@@ -452,6 +491,134 @@ function registerTools(server) {
       }, null, 2) }] };
     }
   );
+
+  // أدوات Supabase — تستخدم التوكن المخزن في Render ولا تتطلب مصادقة منفصلة من عميل MCP.
+  server.tool(
+    "supabase_list_projects",
+    "عرض مشاريع Supabase التي يتيح لها التوكن الحالي الوصول.",
+    {},
+    async () => {
+      const data = await supabaseApi("/projects");
+      return { content: [{ type: "text", text: JSON.stringify(data, null, 2) }] };
+    }
+  );
+
+  server.tool(
+    "supabase_get_project",
+    "عرض تفاصيل مشروع Supabase. يمكن تحديد project_ref أو استخدام مشروع SAHM الافتراضي.",
+    { project_ref: projectRefSchema.optional() },
+    async ({ project_ref }) => {
+      const ref = getProjectRef(project_ref);
+      const data = await supabaseApi(`/projects/${encodeURIComponent(ref)}`);
+      return { content: [{ type: "text", text: JSON.stringify(data, null, 2) }] };
+    }
+  );
+
+  server.tool(
+    "supabase_get_project_url",
+    "إرجاع عنوان API لمشروع Supabase.",
+    { project_ref: projectRefSchema.optional() },
+    async ({ project_ref }) => {
+      const ref = getProjectRef(project_ref);
+      return { content: [{ type: "text", text: JSON.stringify({
+        project_ref: ref,
+        project_url: `https://${ref}.supabase.co`
+      }, null, 2) }] };
+    }
+  );
+
+  server.tool(
+    "supabase_list_tables",
+    "عرض الجداول في مخططات قاعدة البيانات، مع أسماء الأعمدة وأنواعها.",
+    {
+      project_ref: projectRefSchema.optional(),
+      schemas: z.array(z.string().min(1)).optional().default(["public"])
+    },
+    async ({ project_ref, schemas = ["public"] }) => {
+      const ref = getProjectRef(project_ref);
+      const query = `
+        select table_schema, table_name, column_name, data_type, is_nullable, column_default
+        from information_schema.columns
+        where table_schema = any(array[${schemas.map(s => "'" + s.replace(/'/g, "''") + "'").join(",")}])
+        order by table_schema, table_name, ordinal_position
+      `;
+      const data = await supabaseApi(`/projects/${encodeURIComponent(ref)}/database/query/read-only`, {
+        method: "POST",
+        body: JSON.stringify({ query })
+      });
+      return { content: [{ type: "text", text: JSON.stringify(data, null, 2) }] };
+    }
+  );
+
+  server.tool(
+    "supabase_execute_sql",
+    "تنفيذ SQL على قاعدة بيانات Supabase المحددة. قد يغيّر البيانات أو بنية القاعدة؛ راجع الاستعلام قبل التنفيذ.",
+    {
+      project_ref: projectRefSchema.optional(),
+      query: z.string().min(1),
+      read_only: z.boolean().optional().default(false)
+    },
+    async ({ project_ref, query, read_only = false }) => {
+      const ref = getProjectRef(project_ref);
+      const endpoint = read_only
+        ? `/projects/${encodeURIComponent(ref)}/database/query/read-only`
+        : `/projects/${encodeURIComponent(ref)}/database/query`;
+      const data = await supabaseApi(endpoint, {
+        method: "POST",
+        body: JSON.stringify({ query })
+      });
+      return { content: [{ type: "text", text: JSON.stringify(data, null, 2) }] };
+    }
+  );
+
+  server.tool(
+    "supabase_list_migrations",
+    "عرض سجل الترحيلات المطبقة في مشروع Supabase.",
+    { project_ref: projectRefSchema.optional() },
+    async ({ project_ref }) => {
+      const ref = getProjectRef(project_ref);
+      const data = await supabaseApi(`/projects/${encodeURIComponent(ref)}/database/migrations`);
+      return { content: [{ type: "text", text: JSON.stringify(data, null, 2) }] };
+    }
+  );
+
+  server.tool(
+    "supabase_apply_migration",
+    "تطبيق ترحيل SQL على قاعدة بيانات Supabase. هذا الإجراء يغيّر قاعدة البيانات فوراً.",
+    {
+      project_ref: projectRefSchema.optional(),
+      name: z.string().min(1).max(120),
+      query: z.string().min(1),
+      rollback: z.string().optional()
+    },
+    async ({ project_ref, name, query, rollback }) => {
+      const ref = getProjectRef(project_ref);
+      const body = { name, query };
+      if (rollback) body.rollback = rollback;
+      const data = await supabaseApi(`/projects/${encodeURIComponent(ref)}/database/migrations`, {
+        method: "POST",
+        body: JSON.stringify(body)
+      });
+      return { content: [{ type: "text", text: JSON.stringify({
+        success: true, project_ref: ref, migration: data
+      }, null, 2) }] };
+    }
+  );
+
+  server.tool(
+    "supabase_get_advisors",
+    "جلب مستشاري الأمان والأداء لمشروع Supabase.",
+    { project_ref: projectRefSchema.optional() },
+    async ({ project_ref }) => {
+      const ref = getProjectRef(project_ref);
+      const [security, performance] = await Promise.all([
+        supabaseApi(`/projects/${encodeURIComponent(ref)}/advisors/security`),
+        supabaseApi(`/projects/${encodeURIComponent(ref)}/advisors/performance`)
+      ]);
+      return { content: [{ type: "text", text: JSON.stringify({ security, performance }, null, 2) }] };
+    }
+  );
+
 }
 
 app.get("/", (_req, res) => {
