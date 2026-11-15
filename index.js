@@ -116,7 +116,8 @@ async function supabaseApi(path, options = {}) {
 function getProjectRef(value) {
   return value || process.env.SUPABASE_PROJECT_REF || DEFAULT_SUPABASE_PROJECT_REF;
 }
-\nfunction registerTools(server) {
+
+function registerTools(server) {
   // استعراض الملفات
   server.tool(
     "list_files",
